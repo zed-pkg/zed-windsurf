@@ -30,32 +30,86 @@ class ProjectStore {
     this.onDidChange = this.emitter.event;
     this.refreshPromise = null;
     this.debounceTimer = null;
+    this.latestRefresh = null;
+    this.pendingRefresh = null;
+    this.disposed = false;
   }
 
   dispose() {
-    if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    this.disposed = true;
+    this.latestRefresh = null;
+    this.pendingRefresh = null;
+    if (this.debounceTimer !== null) clearTimeout(this.debounceTimer);
+    this.debounceTimer = null;
     this.emitter.dispose();
   }
 
-  scheduleRefresh(delay = 250) {
-    if (!vscode.workspace.getConfiguration('zedPackage').get('autoRefresh', true)) return;
-    if (this.debounceTimer) clearTimeout(this.debounceTimer);
-    this.debounceTimer = setTimeout(() => {
-      this.refresh().catch((error) => this.output.appendLine(`[refresh] ${error.stack ?? error}`));
-    }, delay);
+  clearSnapshot() {
+    this.projects = [];
+    this.cli = { available: false, version: null, binary: null, error: 'Refresh pending.' };
+    this.diagnostics.clear();
+    this.emitter.fire();
   }
 
-  async refresh() {
-    if (this.refreshPromise) return this.refreshPromise;
-    this.refreshPromise = this.performRefresh();
+  scheduleRefresh(delay = 250) {
+    if (this.disposed || !vscode.workspace.getConfiguration('zedPackage').get('autoRefresh', true)) return;
+    // Invalidate synchronously, before the debounce interval. An old scan
+    // must not publish after an observed change.
+    this.latestRefresh = null;
+    this.pendingRefresh = null;
+    if (this.debounceTimer !== null) clearTimeout(this.debounceTimer);
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      this.refresh().catch((error) => {
+        if (!this.disposed) this.output.appendLine(`[refresh] ${error.stack ?? error}`);
+      });
+    }, delay);
+    this.clearSnapshot();
+  }
+
+  refresh() {
+    if (this.disposed) return Promise.resolve();
+    if (this.debounceTimer !== null) clearTimeout(this.debounceTimer);
+    this.debounceTimer = null;
+    // Unique object identity does not wrap or depend on file content.
+    const token = {};
+    this.latestRefresh = token;
+    this.pendingRefresh = token;
+    if (!this.refreshPromise) {
+      this.refreshPromise = Promise.resolve().then(() => this.drainRefreshes());
+    }
+    const result = this.refreshPromise;
+    this.clearSnapshot();
+    return result;
+  }
+
+  async drainRefreshes() {
     try {
-      await this.refreshPromise;
+      while (!this.disposed && this.pendingRefresh !== null) {
+        const token = this.pendingRefresh;
+        this.pendingRefresh = null;
+        let snapshot;
+        try {
+          snapshot = await this.collectSnapshot();
+        } catch (error) {
+          if (!this.disposed && this.latestRefresh === token) throw error;
+          continue;
+        }
+        if (this.disposed || this.latestRefresh !== token) continue;
+        this.cli = snapshot.cli;
+        this.projects = snapshot.projects;
+        this.publishDiagnostics();
+        this.emitter.fire();
+        if (!this.disposed) this.output.appendLine(`[refresh] ${new Date().toISOString()} inspected ${snapshot.projects.length} zed-pkg project(s); CLI ${snapshot.cli.available ? snapshot.cli.version ?? 'available' : 'unavailable'}.`);
+      }
     } finally {
+      // Clear inside the draining async function, not a later promise callback:
+      // a request arriving after the loop exits must start its own scan.
       this.refreshPromise = null;
     }
   }
 
-  async performRefresh() {
+  async collectSnapshot() {
     const maxProjects = vscode.workspace.getConfiguration('zedPackage').get('maxProjects', 100);
     const exclude = '**/{.git,node_modules,zed_modules,.zed,.zed-pack,target,dist,build}/**';
     const [manifestUris, lockUris] = await Promise.all([
@@ -72,7 +126,7 @@ class ProjectStore {
       roots.set(root, current);
     }
 
-    this.cli = await detectCli(this.output);
+    const cli = await detectCli(this.output);
     const projects = [];
     const boundedRoots = [...roots.entries()]
       .sort(([left], [right]) => left.localeCompare(right))
@@ -90,15 +144,12 @@ class ProjectStore {
         manifestText,
         lockText,
         hasModules,
-        cli: this.cli
+        cli
       });
       projects.push({ ...model, rootUri, manifestUri: files.manifestUri, lockUri: files.lockUri, manifestText, lockText });
     }
 
-    this.projects = projects;
-    this.publishDiagnostics();
-    this.emitter.fire();
-    this.output.appendLine(`[refresh] ${new Date().toISOString()} inspected ${projects.length} zed-pkg project(s); CLI ${this.cli.available ? this.cli.version ?? 'available' : 'unavailable'}.`);
+    return { cli, projects };
   }
 
   publishDiagnostics() {
@@ -567,6 +618,7 @@ async function activate(context) {
     if (event.affectsConfiguration('zedPackage')) store.scheduleRefresh(0);
   }));
   context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(() => store.scheduleRefresh(0)));
+  context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => store.scheduleRefresh(0)));
 
   await store.refresh();
 }
